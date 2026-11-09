@@ -64,5 +64,18 @@ assert(xmgl.length >= 1 && xmgl.some(h => h.path === "b/项目管理.md"), "首�
 const hanzi = idxP.search("笔记");
 assert(hanzi.length >= 1, "中文查询不受影响");
 
+console.log("[6] 模糊音容错（v0.3）");
+const idxF = new ZhSearchIndex();
+await idxF.buildAll([
+  { path: "f/知识管理.md", title: "知识管理", content: "内容" },
+  { path: "f/牛奶.md", title: "牛奶", content: "内容" },
+]);
+const zishi = idxF.search("zishi");
+assert(zishi.length >= 1 && zishi.some(h => h.path === "f/知识管理.md"), "平舌 zishi 命中「知识管理」（zh→z）");
+const niunai = idxF.search("liunai");
+assert(niunai.length >= 1 && niunai.some(h => h.path === "f/牛奶.md"), "l/n 混拼 liunai 命中「牛奶」（n→l）");
+const exact = idxF.search("zhishi");
+assert(exact.length >= 1 && exact.some(h => h.path === "f/知识管理.md"), "标准拼音 zhishi 仍命中");
+
 console.log(failed === 0 ? "\n全部通过 ✓" : `\n${failed} 项失败 ✗`);
 process.exit(failed === 0 ? 0 : 1);

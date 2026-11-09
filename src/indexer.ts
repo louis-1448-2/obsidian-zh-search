@@ -1,6 +1,6 @@
 import MiniSearch, { type SearchResult } from "minisearch";
 import { tokenizeJoined, tokenize } from "./segmenter.ts";
-import { titlePinyin } from "./pinyin.ts";
+import { titlePinyin, fuzzyVariants } from "./pinyin.ts";
 
 export interface DocRecord {
   id: string;        // file.path
@@ -87,12 +87,28 @@ export class ZhSearchIndex {
     this.docCount = this.mini.documentCount;
   }
 
-  /** 查询：中文查询先分词再交 BM25；返回带片段的命中 */
+  /** 查询：中文查询先分词再交 BM25；ASCII 查询做模糊音变体展开合并去重 */
   search(query: string, limit = 20): Hit[] {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    const joined = tokenizeJoined(trimmed);
-    const results: SearchResult[] = this.mini.search(joined).slice(0, limit);
+
+    const isAscii = /^[a-zA-Z][a-zA-Z ]*$/.test(trimmed);
+    const queries = isAscii
+      ? fuzzyVariants(trimmed.toLowerCase())
+      : [tokenizeJoined(trimmed)];
+
+    // 多变体查询：同一文档取最高分
+    const best = new Map<string, SearchResult>();
+    for (const q of queries) {
+      for (const r of this.mini.search(q)) {
+        const prev = best.get(r.id);
+        if (!prev || r.score > prev.score) best.set(r.id, r);
+      }
+    }
+    const results = [...best.values()]
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+
     return results.map((r) => ({
       path: r.path as string,
       title: r.title as string,

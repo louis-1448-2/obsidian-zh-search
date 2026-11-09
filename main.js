@@ -26363,6 +26363,41 @@ function pinyin(word, options) {
 }
 
 // src/pinyin.ts
+var FUZZY_PAIRS = [
+  ["zh", "z"],
+  ["ch", "c"],
+  ["sh", "s"],
+  ["n", "l"],
+  ["ang", "an"],
+  ["eng", "en"],
+  ["ing", "in"]
+];
+function fuzzyVariants(query) {
+  if (!/^[a-z]+( [a-z]+)*$/.test(query)) return [query];
+  const spots = [];
+  for (const [a, b] of FUZZY_PAIRS) {
+    for (const [from, to] of [[a, b], [b, a]]) {
+      let i = query.indexOf(from);
+      while (i !== -1) {
+        spots.push({ start: i, from, to });
+        i = query.indexOf(from, i + from.length);
+      }
+    }
+  }
+  if (spots.length === 0) return [query];
+  if (spots.length > 6) return [query];
+  const variants = /* @__PURE__ */ new Set();
+  const total = 1 << spots.length;
+  for (let mask = 0; mask < total && variants.size < 64; mask++) {
+    const sorted = [...spots].sort((x, y) => y.start - x.start);
+    let s = query;
+    sorted.forEach((sp, idx) => {
+      if (mask >> idx & 1) s = s.slice(0, sp.start) + sp.to + s.slice(sp.start + sp.from.length);
+    });
+    variants.add(s);
+  }
+  return [...variants];
+}
 function titlePinyin(title) {
   const tokens = tokenize(title).filter((t) => /\p{Script=Han}/u.test(t));
   if (tokens.length === 0) return "";
@@ -26441,12 +26476,20 @@ var ZhSearchIndex = class {
     }
     this.docCount = this.mini.documentCount;
   }
-  /** 查询：中文查询先分词再交 BM25；返回带片段的命中 */
+  /** 查询：中文查询先分词再交 BM25；ASCII 查询做模糊音变体展开合并去重 */
   search(query, limit = 20) {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    const joined = tokenizeJoined(trimmed);
-    const results = this.mini.search(joined).slice(0, limit);
+    const isAscii = /^[a-zA-Z][a-zA-Z ]*$/.test(trimmed);
+    const queries = isAscii ? fuzzyVariants(trimmed.toLowerCase()) : [tokenizeJoined(trimmed)];
+    const best = /* @__PURE__ */ new Map();
+    for (const q of queries) {
+      for (const r of this.mini.search(q)) {
+        const prev = best.get(r.id);
+        if (!prev || r.score > prev.score) best.set(r.id, r);
+      }
+    }
+    const results = [...best.values()].sort((a, b) => b.score - a.score).slice(0, limit);
     return results.map((r) => ({
       path: r.path,
       title: r.title,

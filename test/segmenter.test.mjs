@@ -77,5 +77,37 @@ assert(niunai.length >= 1 && niunai.some(h => h.path === "f/牛奶.md"), "l/n �
 const exact = idxF.search("zhishi");
 assert(exact.length >= 1 && exact.some(h => h.path === "f/知识管理.md"), "标准拼音 zhishi 仍命中");
 
+console.log("[7] 索引持久化（v0.4）");
+const idxA = new ZhSearchIndex();
+await idxA.buildAll([
+  { path: "a/笔记.md", title: "笔记", content: "长期积累的笔记内容" },
+  { path: "b/项目.md", title: "项目", content: "项目排期与风险" },
+]);
+const dump = idxA.toJSON();
+assert(typeof dump === "string" && dump.length > 100, "toJSON 产出非空 JSON");
+// round-trip：新实例恢复后查询一致
+const idxB = new ZhSearchIndex();
+assert(idxB.loadFromJSON(dump) === true, "loadFromJSON 恢复成功");
+const rt = idxB.search("笔记管理");
+assert(rt.length >= 1 && rt.some(h => h.path === "a/笔记.md"), "恢复后查询命中一致");
+assert(idxB.docCount === 2, "恢复后文档数一致（" + idxB.docCount + "）");
+assert(JSON.stringify(idxB.indexedPaths().sort()) === JSON.stringify(["a/笔记.md", "b/项目.md"]), "paths 快照正确");
+// 坏数据防御
+const idxC = new ZhSearchIndex();
+assert(idxC.loadFromJSON("{broken json") === false, "坏 JSON 安全返回 false");
+assert(idxC.loadFromJSON(JSON.stringify({ v: 999, mini: {}, paths: [] })) === false, "版本不符返回 false");
+// 恢复后增量维护仍可用
+idxB.setRaw("b/项目.md", "项目排期与风险");
+idxB.update("c/新篇.md", "新篇", "新增的检索引擎讨论");
+const added = idxB.search("检索引擎");
+assert(added.length === 1 && added[0].path === "c/新篇.md", "恢复后增量更新可用");
+idxB.remove("a/笔记.md");
+const gone = idxB.search("笔记");
+assert(gone.every(h => h.path !== "a/笔记.md"), "恢复后删除可用");
+// 片段回填后 snippet 生效
+idxB.setRaw("c/新篇.md", "新增的检索引擎讨论");
+const sn = idxB.search("检索引擎")[0];
+assert(sn && sn.snippet.length > 0, "setRaw 回填后片段生效");
+
 console.log(failed === 0 ? "\n全部通过 ✓" : `\n${failed} 项失败 ✗`);
 process.exit(failed === 0 ? 0 : 1);

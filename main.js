@@ -26422,23 +26422,27 @@ function titlePinyin(title) {
 
 // src/indexer.ts
 var MAX_SNIPPET_RADIUS = 24;
-var ZhSearchIndex = class {
+var PERSIST_VERSION = 1;
+var ZhSearchIndex = class _ZhSearchIndex {
   mini;
   rawCache = /* @__PURE__ */ new Map();
   // path -> 原始正文（用于片段）
+  paths = [];
+  // 已索引 path 快照（持久化校验/差异修复用）
   building = false;
   docCount = 0;
   constructor() {
-    this.mini = new MiniSearch({
-      fields: ["title", "body", "pinyin"],
-      storeFields: ["title", "path"],
-      searchOptions: {
-        prefix: true,
-        fuzzy: 0.2,
-        boost: { title: 4, pinyin: 3 }
-      }
-    });
+    this.mini = new MiniSearch(_ZhSearchIndex.OPTIONS);
   }
+  static OPTIONS = {
+    fields: ["title", "body", "pinyin"],
+    storeFields: ["title", "path"],
+    searchOptions: {
+      prefix: true,
+      fuzzy: 0.2,
+      boost: { title: 4, pinyin: 3 }
+    }
+  };
   /** 分批全量构建；onProgress(已完成, 总数) */
   async buildAll(files, onProgress) {
     this.building = true;
@@ -26452,6 +26456,7 @@ var ZhSearchIndex = class {
         onProgress?.(Math.min(i + BATCH, files.length), files.length);
         await new Promise((r) => globalThis.setTimeout(r, 0));
       }
+      this.paths = files.map((f) => f.path);
       this.docCount = files.length;
     } finally {
       this.building = false;
@@ -26466,6 +26471,7 @@ var ZhSearchIndex = class {
     } catch {
     }
     this.mini.add(doc);
+    if (!this.paths.includes(path)) this.paths.push(path);
     this.docCount = this.mini.documentCount;
   }
   remove(path) {
@@ -26474,7 +26480,47 @@ var ZhSearchIndex = class {
       this.mini.discard(path);
     } catch {
     }
+    this.paths = this.paths.filter((p) => p !== path);
     this.docCount = this.mini.documentCount;
+  }
+  /** 回填原文缓存（持久化加载后由调用方后台补齐，供片段预览） */
+  setRaw(path, content) {
+    this.rawCache.set(path, content);
+  }
+  /** 当前已索引的 path 快照 */
+  indexedPaths() {
+    return [...this.paths];
+  }
+  /** 序列化索引（rawCache 不含；格式 { v, mini, paths }），失败返回 null */
+  toJSON() {
+    try {
+      return JSON.stringify({
+        v: PERSIST_VERSION,
+        mini: this.mini.toJSON(),
+        paths: this.paths
+      });
+    } catch {
+      return null;
+    }
+  }
+  /** 从持久化数据恢复索引；成功返回 true（rawCache 需调用方回填） */
+  loadFromJSON(json) {
+    try {
+      const data = JSON.parse(json);
+      if (data.v !== PERSIST_VERSION || !data.mini || !Array.isArray(data.paths)) {
+        return false;
+      }
+      this.mini = MiniSearch.loadJSON(JSON.stringify(data.mini), {
+        fields: [..._ZhSearchIndex.OPTIONS.fields],
+        storeFields: [..._ZhSearchIndex.OPTIONS.storeFields]
+      });
+      this.paths = [...data.paths];
+      this.rawCache.clear();
+      this.docCount = this.mini.documentCount;
+      return this.docCount > 0;
+    } catch {
+      return false;
+    }
   }
   /** 查询：中文查询先分词再交 BM25；ASCII 查询做模糊音变体展开合并去重 */
   search(query, limit = 20) {
@@ -26604,9 +26650,11 @@ var DEFAULT_SETTINGS = {
   maxResults: 20,
   excludeFolders: []
 };
+var INDEX_FILE = ".obsidian/plugins/zh-search/search-index.json";
 var ZhSearchPlugin = class extends import_obsidian3.Plugin {
   settings = DEFAULT_SETTINGS;
   index = new ZhSearchIndex();
+  debouncedPersist;
   async onload() {
     await this.loadSettings();
     this.addCommand({
@@ -26617,8 +26665,9 @@ var ZhSearchPlugin = class extends import_obsidian3.Plugin {
       }
     });
     this.addSettingTab(new ZhSearchSettingTab(this.app, this));
+    this.debouncedPersist = (0, import_obsidian3.debounce)(() => void this.persistIndex(), 5e3, true);
     this.app.workspace.onLayoutReady(() => {
-      void this.rebuildIndex(false);
+      void this.startupIndex();
     });
     const debouncedIndex = (0, import_obsidian3.debounce)((file) => this.indexFile(file), 800, true);
     this.registerEvent(
@@ -26635,21 +26684,77 @@ var ZhSearchPlugin = class extends import_obsidian3.Plugin {
       this.app.vault.on("rename", (file, oldPath) => {
         this.index.remove(oldPath);
         if (file instanceof import_obsidian3.TFile && file.extension === "md") void this.indexFile(file);
+        this.debouncedPersist?.();
       })
     );
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
         this.index.remove(file.path);
+        this.debouncedPersist?.();
       })
     );
   }
   onunload() {
+    void this.persistIndex();
   }
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
   }
   async saveSettings() {
     await this.saveData(this.settings);
+  }
+  /** 启动流程：持久化加载成功→差异修复+后台回填；失败→全量重建 */
+  async startupIndex() {
+    const loaded = await this.loadPersistedIndex();
+    if (!loaded) {
+      await this.rebuildIndex(false);
+    }
+    this.debouncedPersist?.();
+  }
+  /** 读取持久化索引并做差异修复（新增补索引、删除移除）；返回是否可用 */
+  async loadPersistedIndex() {
+    try {
+      const json = await this.app.vault.adapter.read(INDEX_FILE);
+      if (!this.index.loadFromJSON(json)) return false;
+      const files = this.app.vault.getMarkdownFiles().filter((f) => this.shouldIndex(f));
+      const inVault = new Set(files.map((f) => f.path));
+      const indexed = new Set(this.index.indexedPaths());
+      for (const p of indexed) {
+        if (!inVault.has(p)) this.index.remove(p);
+      }
+      for (const f of files) {
+        if (!indexed.has(f.path)) void this.indexFile(f);
+      }
+      console.info(`\u6C49\u641C\uFF1A\u4ECE\u6301\u4E45\u5316\u7D22\u5F15\u6062\u590D ${this.index.docCount} \u7BC7\uFF0C\u8DF3\u8FC7\u5168\u91CF\u91CD\u5EFA`);
+      void this.hydrateRawCache(files.filter((f) => indexed.has(f.path)));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  /** 后台回填原文缓存：持久化加载后 rawCache 为空，按需补齐供 snippet 展示 */
+  async hydrateRawCache(files) {
+    const BATCH = 100;
+    for (let i = 0; i < files.length; i += BATCH) {
+      for (const f of files.slice(i, i + BATCH)) {
+        try {
+          this.index.setRaw(f.path, await this.app.vault.cachedRead(f));
+        } catch {
+        }
+      }
+      await new Promise((r) => globalThis.setTimeout(r, 0));
+    }
+  }
+  /** 索引写盘（防抖调用；构建中跳过防半成品） */
+  async persistIndex() {
+    try {
+      if (this.index.building) return;
+      const json = this.index.toJSON();
+      if (!json) return;
+      await this.app.vault.adapter.write(INDEX_FILE, json);
+    } catch (e) {
+      console.warn("\u6C49\u641C\uFF1A\u7D22\u5F15\u6301\u4E45\u5316\u5931\u8D25", e);
+    }
   }
   shouldIndex(file) {
     if (file.extension !== "md") return false;
@@ -26663,6 +26768,7 @@ var ZhSearchPlugin = class extends import_obsidian3.Plugin {
       const content = await this.app.vault.cachedRead(file);
       const title = file.basename;
       this.index.update(file.path, title, content);
+      this.debouncedPersist?.();
     } catch (e) {
       console.warn("\u6C49\u641C\uFF1A\u7D22\u5F15\u5931\u8D25", file.path, e);
     }
@@ -26692,5 +26798,6 @@ var ZhSearchPlugin = class extends import_obsidian3.Plugin {
     const msg = `\u6C49\u641C\uFF1A\u7D22\u5F15\u5B8C\u6210\uFF0C\u5171 ${this.index.docCount} \u7BC7`;
     if (notify) new import_obsidian3.Notice(msg);
     else console.info(msg);
+    this.debouncedPersist?.();
   }
 };

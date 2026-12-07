@@ -19,27 +19,33 @@ export interface Hit {
 
 const MAX_SNIPPET_RADIUS = 24; // 片段前后字符数
 
+/** 持久化格式：v1 = { v, mini(MiniSearch JSON), paths[] } */
+const PERSIST_VERSION = 1;
+
 /**
  * 汉搜索引：MiniSearch(BM25) + 中文分词。
- * 全量构建支持分批 + 进度回调，文件事件增量维护。
+ * 全量构建支持分批 + 进度回调，文件事件增量维护；支持索引持久化与启动加载。
  */
 export class ZhSearchIndex {
   private mini: MiniSearch;
   private rawCache = new Map<string, string>(); // path -> 原始正文（用于片段）
+  private paths: string[] = [];                  // 已索引 path 快照（持久化校验/差异修复用）
   building = false;
   docCount = 0;
 
   constructor() {
-    this.mini = new MiniSearch({
-      fields: ["title", "body", "pinyin"],
-      storeFields: ["title", "path"],
-      searchOptions: {
-        prefix: true,
-        fuzzy: 0.2,
-        boost: { title: 4, pinyin: 3 },
-      },
-    });
+    this.mini = new MiniSearch(ZhSearchIndex.OPTIONS);
   }
+
+  private static OPTIONS = {
+    fields: ["title", "body", "pinyin"] as string[],
+    storeFields: ["title", "path"] as string[],
+    searchOptions: {
+      prefix: true,
+      fuzzy: 0.2,
+      boost: { title: 4, pinyin: 3 },
+    },
+  };
 
   /** 分批全量构建；onProgress(已完成, 总数) */
   async buildAll(
@@ -58,6 +64,7 @@ export class ZhSearchIndex {
         // 让出主线程，避免大库卡 UI（globalThis 在浏览器等价 window，且兼容测试环境）
         await new Promise((r) => globalThis.setTimeout(r, 0));
       }
+      this.paths = files.map((f) => f.path);
       this.docCount = files.length;
     } finally {
       this.building = false;
@@ -74,6 +81,7 @@ export class ZhSearchIndex {
       /* 未索引过的文件 discard 会抛错，忽略 */
     }
     this.mini.add(doc);
+    if (!this.paths.includes(path)) this.paths.push(path);
     this.docCount = this.mini.documentCount;
   }
 
@@ -84,7 +92,53 @@ export class ZhSearchIndex {
     } catch {
       /* 忽略未索引 */
     }
+    this.paths = this.paths.filter((p) => p !== path);
     this.docCount = this.mini.documentCount;
+  }
+
+  /** 回填原文缓存（持久化加载后由调用方后台补齐，供片段预览） */
+  setRaw(path: string, content: string): void {
+    this.rawCache.set(path, content);
+  }
+
+  /** 当前已索引的 path 快照 */
+  indexedPaths(): string[] {
+    return [...this.paths];
+  }
+
+  /** 序列化索引（rawCache 不含；格式 { v, mini, paths }），失败返回 null */
+  toJSON(): string | null {
+    try {
+      return JSON.stringify({
+        v: PERSIST_VERSION,
+        mini: this.mini.toJSON(),
+        paths: this.paths,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /** 从持久化数据恢复索引；成功返回 true（rawCache 需调用方回填） */
+  loadFromJSON(json: string): boolean {
+    try {
+      const data = JSON.parse(json) as {
+        v?: number; mini?: unknown; paths?: string[];
+      };
+      if (data.v !== PERSIST_VERSION || !data.mini || !Array.isArray(data.paths)) {
+        return false;
+      }
+      this.mini = MiniSearch.loadJSON(JSON.stringify(data.mini), {
+        fields: [...ZhSearchIndex.OPTIONS.fields],
+        storeFields: [...ZhSearchIndex.OPTIONS.storeFields],
+      });
+      this.paths = [...data.paths];
+      this.rawCache.clear();
+      this.docCount = this.mini.documentCount;
+      return this.docCount > 0;
+    } catch {
+      return false;
+    }
   }
 
   /** 查询：中文查询先分词再交 BM25；ASCII 查询做模糊音变体展开合并去重 */

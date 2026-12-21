@@ -3,7 +3,7 @@
  * 验证分词、跨词命中、相关度排序、片段生成。
  * 运行：npm test
  */
-import { tokenize, tokenizeJoined } from "../src/segmenter.ts";
+import { tokenize, tokenizeJoined, configureTokenizing } from "../src/segmenter.ts";
 import { ZhSearchIndex } from "../src/indexer.ts";
 
 let failed = 0;
@@ -108,6 +108,38 @@ assert(gone.every(h => h.path !== "a/笔记.md"), "恢复后删除可用");
 idxB.setRaw("c/新篇.md", "新增的检索引擎讨论");
 const sn = idxB.search("检索引擎")[0];
 assert(sn && sn.snippet.length > 0, "setRaw 回填后片段生效");
+
+console.log("[8] 自定义词典与停用词（v0.5）");
+// 基线：未配置词典时，生僻专名被切碎（Intl.Segmenter 实证：心斋 -> 心|斋）
+configureTokenizing({});
+const base = tokenize("心斋是修行功夫");
+assert(!base.includes("心斋"), "默认行为：「心斋」被切碎（基线）");
+// 配置词典后合并成整词
+configureTokenizing({ dict: ["心斋"] });
+const merged = tokenize("心斋是修行功夫");
+assert(merged.includes("心斋"), "词典合并：「心斋」成整词");
+assert(!merged.includes("心") && !merged.includes("斋"), "合并后不再输出碎 token");
+// 端到端：索引与查询同走合并逻辑，词典词可搜
+const idxD = new ZhSearchIndex();
+await idxD.buildAll([
+  { path: "d/修行.md", title: "修行笔记", content: "每天练习心斋法门" },
+  { path: "d/无关.md", title: "无关", content: "普通内容" },
+]);
+const hitD = idxD.search("心斋");
+assert(hitD.length >= 1 && hitD[0].path === "d/修行.md", "词典词可搜（索引与查询一致）");
+// 自定义停用词
+configureTokenizing({ stopwords: ["功夫"] });
+const sw = tokenize("修行功夫与心法");
+assert(!sw.includes("功夫"), "自定义停用词被过滤");
+assert(sw.includes("心法"), "其余词不受影响");
+// 词典合并先于停用词过滤：含停用字的词条整词保留
+configureTokenizing({ dict: ["的不是"], stopwords: [] });
+const pri = tokenize("这的不是问题");
+assert(pri.includes("的不是"), "合并先于停用词：含「的」的词条整词保留");
+// 恢复默认后行为还原
+configureTokenizing({});
+const rest = tokenize("心斋是修行功夫");
+assert(!rest.includes("心斋"), "恢复默认后行为还原");
 
 console.log(failed === 0 ? "\n全部通过 ✓" : `\n${failed} 项失败 ✗`);
 process.exit(failed === 0 ? 0 : 1);

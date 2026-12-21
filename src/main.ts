@@ -2,15 +2,20 @@ import { Notice, Plugin, TFile, TAbstractFile, debounce } from "obsidian";
 import { ZhSearchIndex } from "./indexer.ts";
 import { SearchModal } from "./modal.ts";
 import { ZhSearchSettingTab } from "./settings.ts";
+import { configureTokenizing } from "./segmenter.ts";
 
 interface ZhSearchSettings {
   maxResults: number;
   excludeFolders: string[];
+  customDict: string[];      // 自定义词典：每行一个词条，保护专有名词不被切碎
+  customStopwords: string[]; // 自定义停用词：每行一个，不进索引
 }
 
 const DEFAULT_SETTINGS: ZhSearchSettings = {
   maxResults: 20,
   excludeFolders: [],
+  customDict: [],
+  customStopwords: [],
 };
 
 /** 持久化索引文件（vault 根相对路径，随插件目录存在/删除） */
@@ -74,6 +79,15 @@ export default class ZhSearchPlugin extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    this.applyTokenConfig();
+  }
+
+  /** 把词典/停用词注入分词器（启动与设置变更时调用；变更后需重建索引才对存量生效） */
+  applyTokenConfig(): void {
+    configureTokenizing({
+      dict: this.settings.customDict,
+      stopwords: this.settings.customStopwords,
+    });
   }
 
   async saveSettings() {

@@ -1,8 +1,10 @@
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { App, PluginSettingTab, Setting, debounce } from "obsidian";
 import type ZhSearchPlugin from "./main.ts";
 
 export class ZhSearchSettingTab extends PluginSettingTab {
   plugin: ZhSearchPlugin;
+  // 词典/停用词输入防抖重建（token 流变化需全量重建才对存量文档生效）
+  private debouncedRebuild = debounce(() => void this.plugin.rebuildIndex(true), 1500, true);
 
   constructor(app: App, plugin: ZhSearchPlugin) {
     super(app, plugin);
@@ -38,6 +40,36 @@ export class ZhSearchSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         })
       );
+
+    new Setting(containerEl)
+      .setName("自定义词典")
+      .setDesc("每行一个词条，保护专有名词不被切碎（如：心斋、PKMer）。修改后自动重建索引。")
+      .addTextArea((t) => {
+        t.setValue(this.plugin.settings.customDict.join("\n"))
+          .onChange(async (v) => {
+            this.plugin.settings.customDict = v.split("\n").map((s) => s.trim()).filter(Boolean);
+            this.plugin.applyTokenConfig();
+            await this.plugin.saveSettings();
+            this.debouncedRebuild();
+          });
+        t.inputEl.rows = 5;
+        t.inputEl.cols = 40;
+      });
+
+    new Setting(containerEl)
+      .setName("自定义停用词")
+      .setDesc("每行一个，这些词不进索引、不参与搜索（在默认虚词表之外追加）。修改后自动重建索引。")
+      .addTextArea((t) => {
+        t.setValue(this.plugin.settings.customStopwords.join("\n"))
+          .onChange(async (v) => {
+            this.plugin.settings.customStopwords = v.split("\n").map((s) => s.trim()).filter(Boolean);
+            this.plugin.applyTokenConfig();
+            await this.plugin.saveSettings();
+            this.debouncedRebuild();
+          });
+        t.inputEl.rows = 5;
+        t.inputEl.cols = 40;
+      });
 
     new Setting(containerEl)
       .setName("重建索引")
